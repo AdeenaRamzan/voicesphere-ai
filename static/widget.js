@@ -100,8 +100,28 @@
 
   var currentAudio = null;
   var isRecording = false;
+  var isStarting = false;
   var mediaRecorder = null;
   var audioChunks = [];
+  var recordingMimeType = 'audio/webm';
+  var recordingStartTime = 0;
+
+  function pickSupportedMimeType() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+    var candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/ogg', 'audio/mp4'];
+    for (var i = 0; i < candidates.length; i++) {
+      if (MediaRecorder.isTypeSupported(candidates[i])) return candidates[i];
+    }
+    return '';
+  }
+
+  function getExtensionForMime(mimeType) {
+    var lower = (mimeType || '').toLowerCase();
+    if (lower.indexOf('mp4') !== -1 || lower.indexOf('m4a') !== -1) return 'mp4';
+    if (lower.indexOf('ogg') !== -1) return 'ogg';
+    if (lower.indexOf('wav') !== -1) return 'wav';
+    return 'webm';
+  }
 
   launcher.addEventListener('click', function () { panel.classList.toggle('open'); });
   closeBtn.addEventListener('click', function () { panel.classList.remove('open'); });
@@ -166,23 +186,43 @@
   });
 
   micBtn.addEventListener('click', async function () {
-    if (isRecording) { mediaRecorder.stop(); return; }
+    if (isRecording) {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+      return;
+    }
+    if (isStarting) return;
+    isStarting = true;
     try {
       var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       audioChunks = [];
-      mediaRecorder = new MediaRecorder(stream);
-      mediaRecorder.ondataavailable = function (e) { if (e.data.size > 0) audioChunks.push(e.data); };
+      var preferredMime = pickSupportedMimeType();
+      mediaRecorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      recordingMimeType = mediaRecorder.mimeType || preferredMime || 'audio/webm';
+      mediaRecorder.ondataavailable = function (e) { if (e.data && e.data.size > 0) audioChunks.push(e.data); };
       mediaRecorder.onstop = async function () {
+        var elapsedMs = Date.now() - recordingStartTime;
         stream.getTracks().forEach(function (t) { t.stop(); });
         isRecording = false;
         micBtn.classList.remove('recording');
+        var cleanMime = (recordingMimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+        var blob = new Blob(audioChunks, { type: cleanMime });
+        if (!audioChunks.length || blob.size < 1000 || elapsedMs < 250) {
+          setStatus('Recording too short. Speak a bit longer.');
+          setTimeout(function () { setStatus(''); }, 1800);
+          return;
+        }
         setStatus('Transcribing...');
-        var blob = new Blob(audioChunks, { type: 'audio/webm' });
+        var ext = getExtensionForMime(cleanMime);
         var formData = new FormData();
-        formData.append('file', blob, 'recording.webm');
+        formData.append('file', blob, 'recording.' + ext);
         try {
           var res = await fetch(API_BASE + '/api/transcribe', { method: 'POST', body: formData });
-          var data = await res.json();
+          var data = await res.json().catch(function () { return {}; });
+          if (!res.ok) {
+            throw new Error(data.detail || 'Transcription failed (HTTP ' + res.status + ')');
+          }
           if (data.text && data.text.trim()) {
             await sendMessage(data.text.trim(), data.language);
           } else {
@@ -193,12 +233,15 @@
           setStatus('Error: ' + err.message);
         }
       };
-      mediaRecorder.start();
+      recordingStartTime = Date.now();
+      mediaRecorder.start(250);
       isRecording = true;
       micBtn.classList.add('recording');
       setStatus('Listening...');
     } catch (err) {
       setStatus('Microphone access denied');
+    } finally {
+      isStarting = false;
     }
   });
 })();

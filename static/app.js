@@ -16,14 +16,40 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // State Variables
     let isRecording = false;
+    let isStarting = false;
     let mediaRecorder = null;
     let audioChunks = [];
+    let recordingMimeType = 'audio/webm';
+    let recordingStartTime = 0;
     let audioContext = null;
     let analyser = null;
     let dataArray = null;
     let animationId = null;
     let speechRecognition = null;
     let currentAudio = null;
+
+    function pickSupportedMimeType() {
+        if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+            return '';
+        }
+        const candidates = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/ogg;codecs=opus',
+            'audio/ogg',
+            'audio/mp4',
+        ];
+        return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+    }
+
+    function getExtensionForMime(mimeType) {
+        const lower = (mimeType || '').toLowerCase();
+        if (lower.includes('mp4') || lower.includes('m4a')) return 'mp4';
+        if (lower.includes('ogg')) return 'ogg';
+        if (lower.includes('wav')) return 'wav';
+        if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+        return 'webm';
+    }
 
     // Canvas Sizing
     function resizeCanvas() {
@@ -79,6 +105,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (!isTyping) {
                 e.preventDefault();
+                if (e.repeat) return;
                 if (isRecording) {
                     stopRecording();
                 } else {
@@ -90,23 +117,37 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Start Audio Capture
     async function startRecording() {
-        if (isRecording) return;
-        
+        if (isRecording || isStarting) return;
+        isStarting = true;
+
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             audioChunks = [];
-            mediaRecorder = new MediaRecorder(stream);
+            const preferredMime = pickSupportedMimeType();
+            mediaRecorder = preferredMime
+                ? new MediaRecorder(stream, { mimeType: preferredMime })
+                : new MediaRecorder(stream);
+            recordingMimeType = mediaRecorder.mimeType || preferredMime || 'audio/webm';
 
             mediaRecorder.ondataavailable = (e) => {
-                if (e.data.size > 0) {
+                if (e.data && e.data.size > 0) {
                     audioChunks.push(e.data);
                 }
             };
 
             mediaRecorder.onstop = async () => {
-                const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                const elapsedMs = Date.now() - recordingStartTime;
+                const cleanMime = (recordingMimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+                const audioBlob = new Blob(audioChunks, { type: cleanMime });
                 stream.getTracks().forEach(track => track.stop());
-                await processAudioInput(audioBlob);
+
+                if (!audioChunks.length || audioBlob.size < 1000 || elapsedMs < 250) {
+                    setStatus('ready', 'Ready');
+                    updateCaptions('Recording was too short or empty. Please speak a bit longer and try again.', 'IDLE', 'System');
+                    return;
+                }
+
+                await processAudioInput(audioBlob, cleanMime);
             };
 
             // Audio Visualizer Setup
@@ -117,7 +158,8 @@ document.addEventListener('DOMContentLoaded', () => {
             source.connect(analyser);
             dataArray = new Uint8Array(analyser.frequencyBinCount);
 
-            mediaRecorder.start();
+            recordingStartTime = Date.now();
+            mediaRecorder.start(250);
             isRecording = true;
             micBtn.classList.add('recording');
             setStatus('listening', 'Listening...');
@@ -130,7 +172,10 @@ document.addEventListener('DOMContentLoaded', () => {
             drawVisualizer();
         } catch (err) {
             console.error('Microphone access error:', err);
+            setStatus('ready', 'Error');
             updateCaptions('Microphone access error. Please allow mic permissions.', 'ERROR', 'System');
+        } finally {
+            isStarting = false;
         }
     }
 
@@ -148,6 +193,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (animationId) {
             cancelAnimationFrame(animationId);
+            animationId = null;
+        }
+        if (audioContext && audioContext.state !== 'closed') {
+            audioContext.close().catch(() => {});
+            audioContext = null;
         }
         drawIdleVisualizer();
         setStatus('processing', 'Transcribing...');
@@ -155,10 +205,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Process Recorded Audio File via Backend API
-    async function processAudioInput(audioBlob) {
+    async function processAudioInput(audioBlob, mimeType) {
         try {
+            const ext = getExtensionForMime(mimeType || audioBlob.type);
             const formData = new FormData();
-            formData.append('file', audioBlob, 'recording.webm');
+            formData.append('file', audioBlob, `recording.${ext}`);
 
             // 1. Transcribe with Whisper
             const transcribeRes = await fetch('/api/transcribe', {
@@ -167,8 +218,8 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
             if (!transcribeRes.ok) {
-                const errData = await transcribeRes.json();
-                throw new Error(errData.detail || 'Transcription failed');
+                const errData = await transcribeRes.json().catch(() => ({}));
+                throw new Error(errData.detail || `Transcription failed (HTTP ${transcribeRes.status})`);
             }
 
             const transcribeData = await transcribeRes.json();
@@ -198,8 +249,8 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
             if (!chatRes.ok) {
-                const errData = await chatRes.json();
-                throw new Error(errData.detail || 'Chat request failed');
+                const errData = await chatRes.json().catch(() => ({}));
+                throw new Error(errData.detail || `Chat request failed (HTTP ${chatRes.status})`);
             }
 
             const chatData = await chatRes.json();

@@ -52,6 +52,39 @@ class TTSRequest(BaseModel):
     text: str
     lang: Optional[str] = "en"  # gTTS voice code, e.g. "es", "fr", "ur"
 
+def _normalize_audio_upload(content: bytes, filename: Optional[str], content_type: Optional[str]) -> tuple[str, str]:
+    """Validate audio payload and align filename extension/MIME type with container magic bytes."""
+    if not content or len(content) < 256:
+        raise HTTPException(
+            status_code=400,
+            detail="Audio recording was empty or too short. Please speak for at least half a second and try again.",
+        )
+
+    # Check container signatures so Safari/Firefox/Chrome recordings match Groq Whisper expectations
+    if content.startswith(b"\x1a\x45\xdf\xa3"):
+        # WebM/Matroska requires at least one Cluster (0x1F43B675) to contain audio frames
+        if b"\x1f\x43\xb6\x75" not in content:
+            raise HTTPException(
+                status_code=400,
+                detail="No audio frames were captured. Please hold/speak a bit longer and try again.",
+            )
+        return "recording.webm", "audio/webm"
+    if content.startswith(b"OggS"):
+        return "recording.ogg", "audio/ogg"
+    if content.startswith(b"RIFF") and content[8:12] == b"WAVE":
+        return "recording.wav", "audio/wav"
+    if len(content) >= 8 and content[4:8] == b"ftyp":
+        return "recording.mp4", "audio/mp4"
+    if content.startswith(b"fLaC"):
+        return "recording.flac", "audio/flac"
+    if content.startswith(b"ID3") or (len(content) >= 2 and content[0] == 0xFF and (content[1] & 0xE0) == 0xE0):
+        return "recording.mp3", "audio/mpeg"
+
+    base_type = (content_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+    safe_name = filename or "recording.webm"
+    return safe_name, base_type
+
+
 @app.post("/api/transcribe")
 async def transcribe_audio(file: UploadFile = File(...), language: Optional[str] = Form(None)):
     """Transcribe uploaded audio using Groq Whisper. Auto-detects language unless one is forced.
@@ -64,12 +97,12 @@ async def transcribe_audio(file: UploadFile = File(...), language: Optional[str]
 
     try:
         content = await file.read()
-        filename = file.filename or "recording.webm"
+        filename, mime_type = _normalize_audio_upload(content, file.filename, file.content_type)
 
         url = "https://api.groq.com/openai/v1/audio/transcriptions"
         headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
 
-        files = {"file": (filename, content, file.content_type or "audio/webm")}
+        files = {"file": (filename, content, mime_type)}
         data = {
             "model": GROQ_WHISPER_MODEL,
             "temperature": 0,
@@ -87,8 +120,9 @@ async def transcribe_audio(file: UploadFile = File(...), language: Optional[str]
                 "language": detected_language,
                 "tts_code": LANGUAGE_TO_TTS_CODE.get(detected_language, DEFAULT_TTS_CODE),
             }
-        else:
-            raise HTTPException(status_code=response.status_code, detail=f"Groq Whisper error: {response.text}")
+        raise HTTPException(status_code=response.status_code, detail=f"Groq Whisper error: {response.text}")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -132,6 +166,8 @@ async def chat_completion(request: ChatRequest):
             return {"response": reply}
         else:
             raise HTTPException(status_code=response.status_code, detail=f"Groq Chat error: {response.text}")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
