@@ -13,7 +13,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_CHAT_MODEL = "llama-3.3-70b-versatile"
+GROQ_CHAT_MODEL = os.environ.get("GROQ_CHAT_MODEL", "qwen/qwen3.8-27b")
+GROQ_CHAT_FALLBACK_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 GROQ_WHISPER_MODEL = "whisper-large-v3"
 
 # Language name (as returned by Whisper) -> gTTS voice code.
@@ -148,24 +149,37 @@ async def chat_completion(request: ChatRequest):
         + language_instruction
     )
 
-    payload = {
-        "model": GROQ_CHAT_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": request.message}
-        ],
-        "temperature": 0.7,
-        "max_tokens": 500
-    }
+    models_to_try = list(dict.fromkeys([GROQ_CHAT_MODEL, *GROQ_CHAT_FALLBACK_MODELS]))
 
     try:
-        response = requests.post(url, headers=headers, json=payload)
-        if response.status_code == 200:
-            data = response.json()
-            reply = data["choices"][0]["message"]["content"]
-            return {"response": reply}
-        else:
-            raise HTTPException(status_code=response.status_code, detail=f"Groq Chat error: {response.text}")
+        last_error = None
+        for model_name in models_to_try:
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": request.message}
+                ],
+                "temperature": 0.7,
+                "max_tokens": 400
+            }
+            if model_name.startswith("openai/gpt-oss"):
+                payload["reasoning_effort"] = "low"
+
+            response = requests.post(url, headers=headers, json=payload)
+            if response.status_code == 200:
+                data = response.json()
+                reply = (data["choices"][0]["message"].get("content") or "").strip()
+                if reply:
+                    return {"response": reply}
+                last_error = (502, f"Empty response from model {model_name}")
+                continue
+            last_error = (response.status_code, f"Groq Chat error: {response.text}")
+            if "model_not_found" not in response.text and response.status_code not in (404, 429):
+                break
+
+        status_code, detail = last_error or (500, "Groq Chat failed")
+        raise HTTPException(status_code=status_code, detail=detail)
     except HTTPException:
         raise
     except Exception as e:

@@ -71,7 +71,7 @@ async def chat_completion(query):
         "Content-Type": "application/json"
     }
     payload = {
-        "model": "llama-3.3-70b-versatile",  # Active Groq model
+        "model": "qwen/qwen3.8-27b",  # Active Groq model
         "messages": [{"role": "user", "content": query}],
         "stream": False
     }
